@@ -58,6 +58,7 @@ features_df = pd.read_csv("features.csv")
 
 # Run scoring and FDR estimation
 scored_df = train_and_score_protein(features_df, initial_positives=15, initial_negatives=200)
+scored_df = train_and_score_protein(features_df, initial_positives=15, initial_negatives=200, fdr_method=["grouped", "labelpermutation"])  # adds FDR_grouped and FDR_labelpermutation
 
 
 #peptide-level
