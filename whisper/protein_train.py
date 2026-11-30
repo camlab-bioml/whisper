@@ -7,12 +7,88 @@ import numpy as np
 from sklearn.ensemble import RandomForestClassifier, BaggingClassifier
 from sklearn.preprocessing import StandardScaler
 from scipy.cluster.hierarchy import linkage, fcluster
+from scipy.spatial.distance import squareform
+
+FDR_METHODS = ("individual", "grouped", "labelpermutation")
+
+
+def _q_values(probs, eligible, decoy_probs, divisor):
+    real = probs[eligible]
+    d = np.sort(np.asarray(decoy_probs))
+    uniq = np.unique(real)
+    raw = {}
+    for p in uniq:
+        n_real = (real >= p).sum()
+        n_dec = (len(d) - np.searchsorted(d, p, side="left")) / divisor
+        raw[p] = min(n_dec / n_real if n_real > 0 else 1.0, 1.0)
+    keys = np.sort(uniq)
+    vals = np.empty(len(keys))
+    vals[0] = raw[keys[0]]
+    for i in range(1, len(keys)):
+        vals[i] = min(raw[keys[i]], vals[i - 1])
+    pos = np.clip(np.searchsorted(keys, probs, side="right") - 1, 0, len(keys) - 1)
+    return vals[pos]
+
+
+def _correlation_groups(df_eligible, feature_columns, n_groups):
+    cont = [f for f in feature_columns if f != "zero_or_neg_fc"]
+    dist = 1.0 - df_eligible[cont].corr(method="spearman").abs().to_numpy()
+    np.fill_diagonal(dist, 0.0)
+    labels = fcluster(linkage(squareform(dist, checks=False), method="average"),
+                      t=n_groups, criterion="maxclust")
+    groups = [[f for f, l in zip(cont, labels) if l == g] for g in sorted(set(labels))]
+    return groups + [["zero_or_neg_fc"]]
+
+
+def _grouped_decoys(df_eligible, feature_columns, groups, model, scaler, n_replicates):
+    out = []
+    for rep_i in range(n_replicates):
+        for i, bait in enumerate(df_eligible["Bait"].unique()):
+            np.random.seed(42 + rep_i * 1000 + i)
+            decoy = df_eligible[df_eligible["Bait"] == bait].copy()
+            n = len(decoy)
+            for cols in groups:
+                order = np.random.permutation(n)
+                for col in cols:
+                    decoy[col] = decoy[col].values[order]
+            out.append(model.predict_proba(scaler.transform(decoy[feature_columns].values))[:, 1])
+    return np.concatenate(out)
+
+
+def _label_permutation_decoys(df_eligible, feature_columns, strong_baits,
+                              n_pos, n_neg, n_permutations):
+    df = df_eligible.reset_index(drop=True)
+    X = df[feature_columns].values
+    out = []
+    for k in range(n_permutations):
+        seed = 9000 + k
+        rng = np.random.default_rng(seed)
+        y = pd.Series(0, index=df.index)
+        for bait in strong_baits:
+            idx = df.index[df["Bait"] == bait].to_numpy()
+            if len(idx) < n_pos + n_neg:
+                continue
+            picked = rng.choice(idx, n_pos + n_neg, replace=False)
+            y.loc[picked[:n_pos]] = 1
+            y.loc[picked[n_pos:]] = -1
+        labeled = y[y != 0].index
+        if labeled.empty:
+            continue
+        sc = StandardScaler()
+        rf = RandomForestClassifier(n_estimators=100, random_state=seed)
+        model = BaggingClassifier(estimator=rf, n_estimators=100, random_state=seed)
+        model.fit(sc.fit_transform(X[labeled]), y.loc[labeled])
+        out.append(model.predict_proba(sc.transform(X))[:, 1])
+    return out
 
 def train_and_score_protein(
     features_df: pd.DataFrame,
     initial_positives: int = 15,
     initial_negatives: int = 200,
     n_decoy_replicates: int = 30,
+    fdr_method=None,
+    n_groups: int = 3,
+    n_label_permutations: int = 30,
     save_dir: str = ".",
     protein_out: str = "whisper_protein_scores.csv",
 ) -> pd.DataFrame:
@@ -34,6 +110,16 @@ def train_and_score_protein(
         noisy at a stringent threshold; pooling N of them and dividing the
         decoy count by N estimates the same quantity with roughly 1/sqrt(N)
         the noise. This changes precision, not the definition of the null.
+    fdr_method : str or list of str, optional
+        Extra FDR estimates to add to the default `FDR` column. Any of
+        "individual" (the default `FDR`, always computed), "grouped" (adds
+        `FDR_grouped`) and "labelpermutation" (adds `FDR_labelpermutation`).
+    n_groups : int, default=3
+        Number of correlation groups the continuous features are clustered
+        into for the grouped null.
+    n_label_permutations : int, default=30
+        Number of models refitted on random labels for the label-permutation
+        null.
     save_dir : str, default="."
         Folder the scored table is written to (created if missing).
     protein_out : str, default="whisper_protein_scores.csv"
@@ -44,6 +130,14 @@ def train_and_score_protein(
     pd.DataFrame
         Scored table with predicted probabilities, FDR, and background flags.
     """
+
+    if fdr_method is None:
+        fdr_method = []
+    elif isinstance(fdr_method, str):
+        fdr_method = [fdr_method]
+    unknown = [m for m in fdr_method if m not in FDR_METHODS]
+    if unknown:
+        raise ValueError(f"Unknown fdr_method {unknown}; choose from {list(FDR_METHODS)}")
 
     df_real = features_df.copy().sort_values(["Bait", "Prey"]).reset_index(drop=True)
     np.random.seed(42)
@@ -157,6 +251,20 @@ def train_and_score_protein(
                                    df_real["predicted_probability"].values,
                                    side="right") - 1, 0, len(_fdr_keys) - 1)
     df_real["FDR"] = _fdr_vals[_pos]
+
+    probs = df_real["predicted_probability"].values
+    eligible = ~df_real["is_inert"].values
+    if "grouped" in fdr_method:
+        groups = _correlation_groups(df_eligible, feature_columns, n_groups)
+        decoys = _grouped_decoys(df_eligible, feature_columns, groups,
+                                 bag_rf, scaler, n_decoy_replicates)
+        df_real["FDR_grouped"] = _q_values(probs, eligible, decoys, n_decoy_replicates)
+    if "labelpermutation" in fdr_method:
+        decoys = _label_permutation_decoys(df_eligible, feature_columns, strong_baits,
+                                           initial_positives, initial_negatives,
+                                           n_label_permutations)
+        df_real["FDR_labelpermutation"] = _q_values(probs, eligible,
+                                                    np.concatenate(decoys), len(decoys))
 
     # === Global CV background flag ===
     if "global_cv" in df_real.columns:
